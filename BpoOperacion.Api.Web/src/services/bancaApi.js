@@ -1,10 +1,10 @@
 // URL base de la API .NET 8 (ajústala según el puerto configurado en launchSettings.json cuando uses modo real)
-const API_BASE_URL = "https://localhost:7042";
+const API_BASE_URL = "https://bpo-operacion-banca.onrender.com";
 
 // Interruptor principal:
 // - true  => usa datos simulados en memoria para probar toda la UI en React sin depender del backend ni de la BD
 // - false => hace peticiones HTTP reales contra la API de .NET 8
-const USAR_MOCK = true;
+const USAR_MOCK = false;
 
 // Clave utilizada para guardar el token JWT en localStorage
 const TOKEN_STORAGE_KEY = "bpo_banca_jwt";
