@@ -8,7 +8,7 @@ namespace BpoOperacion.Api.Services;
 // Servicio que coordina repositorios e integraciones externas manteniendo el foco en SLA y resiliencia
 public class GestionOperativaService : IGestionOperativaService
 {
-    // Repositorio para leer/escribir información de titulares y gestiones en SQL Server
+    // Repositorio para leer/escribir información de titulares y gestiones en SQL Server o en memoria
     private readonly IGestionBancariaRepository _repository;
 
     // Cliente SOAP para consultar el estado de interacción/autorizador (Genesys / legado)
@@ -52,7 +52,7 @@ public class GestionOperativaService : IGestionOperativaService
         // 2. Dispara en paralelo la consulta del historial (BD) y el estado externo (SOAP)
         // Así reducimos el tiempo total de espera frente a la operación secuencial y cuidamos el SLA
         var historialTask = _repository.ObtenerHistorialGestionesAsync(documentoLimpio, limite: 20, ct);
-        var integracionTask = _soapClient.ConsultarEstadoInteraccionAsync(documentoLimpio, canalLimpio, ct);
+        var integracionTask = ConsultarIntegracionConContingenciaAsync(documentoLimpio, canalLimpio, ct);
 
         // Espera a que ambas tareas terminen (respetando CancellationToken)
         await Task.WhenAll(historialTask, integracionTask);
@@ -111,6 +111,38 @@ public class GestionOperativaService : IGestionOperativaService
             AsesorCodigo = requestNormalizado.AsesorCodigo,
             FechaCreacionUtc = DateTime.UtcNow
         };
+    }
+
+    // Ejecuta la consulta SOAP y, si lanza excepción, devuelve estado de contingencia sin romper el SLA
+    private async Task<ResultadoIntegracionGenesys> ConsultarIntegracionConContingenciaAsync(
+        string documento,
+        string canal,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await _soapClient.ConsultarEstadoInteraccionAsync(documento, canal, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Fallo al consultar integración SOAP/Genesys para documento {Documento} en canal {Canal}. Activando contingencia.",
+                documento,
+                canal
+            );
+
+            return new ResultadoIntegracionGenesys
+            {
+                EstadoAutorizadorGenesys = "Contingencia",
+                DetalleIntegracion = "No fue posible consultar el servicio SOAP/Genesys. Operación habilitada en contingencia.",
+                IntegracionDegradada = true
+            };
+        }
     }
 
     // Evalúa reglas operativas para alertar al asesor o supervisor sin detener la atención

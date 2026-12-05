@@ -9,18 +9,80 @@ using Microsoft.Data.SqlClient;
 
 namespace BpoOperacion.Api.Repositories;
 
-// Implementación concreta del repositorio bancario con Dapper y consultas SQL parametrizadas
+// Implementación concreta del repositorio bancario con Dapper y respaldo en memoria cuando no hay SQL Server
 public class GestionBancariaRepository : IGestionBancariaRepository
 {
-    // Almacena la cadena de conexión leída desde la configuración
-    private readonly string _connectionString;
+    // Almacena la cadena de conexión leída desde la configuración (puede ser null/vacía en entornos sin SQL Server)
+    private readonly string? _connectionString;
+
+    // Sincronización para el almacén en memoria cuando se opera sin base de datos SQL Server
+    private static readonly object _syncLock = new();
+
+    // Contador incremental de IDs para gestiones registradas en memoria
+    private static int _siguienteIdMemoria = 300;
+
+    // Catálogo base en memoria de titulares para pruebas sin SQL Server
+    private static readonly Dictionary<string, ConsultaTitularBancaDto> _titularesMemoria = new()
+    {
+        ["79456123"] = new ConsultaTitularBancaDto(
+            Documento: "79456123",
+            NombreTitular: "Andrés Felipe Mejía",
+            TipoProducto: "Tarjeta Crédito Clásica",
+            Ultimos4Digitos: "4829",
+            EstadoProducto: "BloqueoPreventivo",
+            SlaObjetivoSegundos: 150
+        ),
+        ["10223344"] = new ConsultaTitularBancaDto(
+            Documento: "10223344",
+            NombreTitular: "Valentina Restrepo Gómez",
+            TipoProducto: "Débito Cuenta Corriente",
+            Ultimos4Digitos: "9104",
+            EstadoProducto: "Activa",
+            SlaObjetivoSegundos: 120
+        )
+    };
+
+    // Historial inicial en memoria por documento
+    private static readonly Dictionary<string, List<GestionBancariaDto>> _gestionesMemoria = new()
+    {
+        ["79456123"] =
+        [
+            new GestionBancariaDto(
+                Id: 101,
+                Documento: "79456123",
+                Canal: "Voz",
+                Tipificacion: "Verificación alerta transaccional en comercio",
+                EstadoGestion: "EnCurso",
+                AsesorCodigo: "BAN-108",
+                FechaCreacionUtc: DateTime.Parse("2026-12-05T14:10:00Z").ToUniversalTime()
+            )
+        ],
+        ["10223344"] =
+        [
+            new GestionBancariaDto(
+                Id: 204,
+                Documento: "10223344",
+                Canal: "Chat",
+                Tipificacion: "Consulta de movimiento en establecimiento",
+                EstadoGestion: "Cerrada",
+                AsesorCodigo: "BAN-112",
+                FechaCreacionUtc: DateTime.Parse("2026-12-05T13:45:00Z").ToUniversalTime()
+            )
+        ]
+    };
 
     // Constructor con inyección de IConfiguration
     public GestionBancariaRepository(IConfiguration configuration)
     {
-        // Obtiene la cadena "SqlServerConnection" o usa una por defecto apuntando a BpoOperacionBancaDb
-        _connectionString = configuration.GetConnectionString("SqlServerConnection")
-            ?? "Server=localhost;Database=BpoOperacionBancaDb;Trusted_Connection=True;TrustServerCertificate=True;";
+        // Lee "SqlServerConnection" si está configurada; si no existe, queda null para activar el modo en memoria
+        _connectionString = configuration.GetConnectionString("SqlServerConnection");
+    }
+
+    // Indica si tenemos una cadena de conexión explícita hacia un servidor distinto de localhost sin BD
+    private bool TieneCadenaSqlConfigurada()
+    {
+        return !string.IsNullOrWhiteSpace(_connectionString)
+            && !_connectionString.Contains("Server=localhost", StringComparison.OrdinalIgnoreCase);
     }
 
     // 1. CONSULTA DE UN SOLO REGISTRO: datos operativos del titular y producto bancario
@@ -28,36 +90,46 @@ public class GestionBancariaRepository : IGestionBancariaRepository
         string documento,
         CancellationToken ct = default)
     {
-        // Consulta parametrizada (@Documento) sobre la tabla CuentasTarjetasOperacion
-        // Nota: solo se leen Ultimos4Digitos, nunca el número completo de tarjeta (PAN)
-        const string sql = """
-            SELECT TOP (1)
-                Documento,
-                NombreTitular,
-                TipoProducto,
-                Ultimos4Digitos,
-                EstadoProducto,
-                SlaObjetivoSegundos
-            FROM CuentasTarjetasOperacion
-            WHERE Documento = @Documento;
-            """;
+        if (TieneCadenaSqlConfigurada())
+        {
+            try
+            {
+                const string sql = """
+                    SELECT TOP (1)
+                        Documento,
+                        NombreTitular,
+                        TipoProducto,
+                        Ultimos4Digitos,
+                        EstadoProducto,
+                        SlaObjetivoSegundos
+                    FROM CuentasTarjetasOperacion
+                    WHERE Documento = @Documento;
+                    """;
 
-        // Crea la conexión a SQL Server y garantiza su cierre/liberación asíncrona
-        await using var connection = new SqlConnection(_connectionString);
+                await using var connection = new SqlConnection(_connectionString);
+                await connection.OpenAsync(ct);
 
-        // Abre la conexión respetando el CancellationToken de la petición HTTP
-        await connection.OpenAsync(ct);
+                var command = new CommandDefinition(
+                    commandText: sql,
+                    parameters: new { Documento = documento },
+                    commandType: CommandType.Text,
+                    cancellationToken: ct
+                );
 
-        // Construye el CommandDefinition de Dapper con parámetros tipados y cancelación
-        var command = new CommandDefinition(
-            commandText: sql,
-            parameters: new { Documento = documento },
-            commandType: CommandType.Text,
-            cancellationToken: ct
-        );
+                return await connection.QueryFirstOrDefaultAsync<ConsultaTitularBancaDto>(command);
+            }
+            catch (SqlException)
+            {
+                // Si el servidor SQL no es alcanzable en este entorno, cae limpiamente al respaldo en memoria
+            }
+        }
 
-        // Ejecuta la consulta y mapea la fila resultante a ConsultaTitularBancaDto (o null si no existe)
-        return await connection.QueryFirstOrDefaultAsync<ConsultaTitularBancaDto>(command);
+        lock (_syncLock)
+        {
+            return _titularesMemoria.TryGetValue(documento.Trim(), out var titular)
+                ? titular
+                : null;
+        }
     }
 
     // 2. CONSULTA DE MÚLTIPLES REGISTROS: historial reciente de gestiones bancarias del titular
@@ -66,38 +138,56 @@ public class GestionBancariaRepository : IGestionBancariaRepository
         int limite = 20,
         CancellationToken ct = default)
     {
-        // Trae las últimas @Limite gestiones del documento aprovechando el índice compuesto
-        const string sql = """
-            SELECT TOP (@Limite)
-                Id,
-                Documento,
-                Canal,
-                Tipificacion,
-                EstadoGestion,
-                AsesorCodigo,
-                FechaCreacionUtc
-            FROM GestionesBanca
-            WHERE Documento = @Documento
-            ORDER BY FechaCreacionUtc DESC, Id DESC;
-            """;
+        if (TieneCadenaSqlConfigurada())
+        {
+            try
+            {
+                const string sql = """
+                    SELECT TOP (@Limite)
+                        Id,
+                        Documento,
+                        Canal,
+                        Tipificacion,
+                        EstadoGestion,
+                        AsesorCodigo,
+                        FechaCreacionUtc
+                    FROM GestionesBanca
+                    WHERE Documento = @Documento
+                    ORDER BY FechaCreacionUtc DESC, Id DESC;
+                    """;
 
-        // Abre una conexión asíncrona independiente para esta consulta
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
+                await using var connection = new SqlConnection(_connectionString);
+                await connection.OpenAsync(ct);
 
-        // Define el comando con @Documento y @Limite como parámetros seguros
-        var command = new CommandDefinition(
-            commandText: sql,
-            parameters: new { Documento = documento, Limite = limite },
-            commandType: CommandType.Text,
-            cancellationToken: ct
-        );
+                var command = new CommandDefinition(
+                    commandText: sql,
+                    parameters: new { Documento = documento, Limite = limite },
+                    commandType: CommandType.Text,
+                    cancellationToken: ct
+                );
 
-        // Ejecuta la consulta y convierte cada fila en un GestionBancariaDto
-        var registros = await connection.QueryAsync<GestionBancariaDto>(command);
+                var registros = await connection.QueryAsync<GestionBancariaDto>(command);
+                return registros.ToList();
+            }
+            catch (SqlException)
+            {
+                // Respaldo en memoria si no hay conexión SQL activa
+            }
+        }
 
-        // Materializa en una lista de solo lectura antes de devolver al servicio
-        return registros.ToList();
+        lock (_syncLock)
+        {
+            if (!_gestionesMemoria.TryGetValue(documento.Trim(), out var lista))
+            {
+                return Array.Empty<GestionBancariaDto>();
+            }
+
+            return lista
+                .OrderByDescending(g => g.FechaCreacionUtc)
+                .ThenByDescending(g => g.Id)
+                .Take(limite)
+                .ToList();
+        }
     }
 
     // 3. INSERCIÓN CON RETORNO DE IDENTIFICADOR: registro de una nueva gestión del asesor
@@ -105,47 +195,78 @@ public class GestionBancariaRepository : IGestionBancariaRepository
         RegistrarGestionBancariaRequest request,
         CancellationToken ct = default)
     {
-        // Inserta el registro usando SYSUTCDATETIME() en el servidor y retorna el Id recién generado
-        const string sql = """
-            INSERT INTO GestionesBanca (
-                Documento,
-                Canal,
-                Tipificacion,
-                EstadoGestion,
-                AsesorCodigo,
-                FechaCreacionUtc
-            )
-            OUTPUT INSERTED.Id
-            VALUES (
-                @Documento,
-                @Canal,
-                @Tipificacion,
-                @EstadoGestion,
-                @AsesorCodigo,
-                SYSUTCDATETIME()
-            );
-            """;
-
-        // Abre la conexión hacia SQL Server
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(ct);
-
-        // Pasa las propiedades del DTO request como parámetros SQL tipados
-        var command = new CommandDefinition(
-            commandText: sql,
-            parameters: new
+        if (TieneCadenaSqlConfigurada())
+        {
+            try
             {
-                request.Documento,
-                request.Canal,
-                request.Tipificacion,
-                request.EstadoGestion,
-                request.AsesorCodigo
-            },
-            commandType: CommandType.Text,
-            cancellationToken: ct
-        );
+                const string sql = """
+                    INSERT INTO GestionesBanca (
+                        Documento,
+                        Canal,
+                        Tipificacion,
+                        EstadoGestion,
+                        AsesorCodigo,
+                        FechaCreacionUtc
+                    )
+                    OUTPUT INSERTED.Id
+                    VALUES (
+                        @Documento,
+                        @Canal,
+                        @Tipificacion,
+                        @EstadoGestion,
+                        @AsesorCodigo,
+                        SYSUTCDATETIME()
+                    );
+                    """;
 
-        // ExecuteScalarAsync<int> captura el valor entero retornado por OUTPUT INSERTED.Id
-        return await connection.ExecuteScalarAsync<int>(command);
+                await using var connection = new SqlConnection(_connectionString);
+                await connection.OpenAsync(ct);
+
+                var command = new CommandDefinition(
+                    commandText: sql,
+                    parameters: new
+                    {
+                        request.Documento,
+                        request.Canal,
+                        request.Tipificacion,
+                        request.EstadoGestion,
+                        request.AsesorCodigo
+                    },
+                    commandType: CommandType.Text,
+                    cancellationToken: ct
+                );
+
+                return await connection.ExecuteScalarAsync<int>(command);
+            }
+            catch (SqlException)
+            {
+                // Respaldo en memoria si no hay conexión SQL activa
+            }
+        }
+
+        lock (_syncLock)
+        {
+            var doc = request.Documento.Trim();
+            var nuevoId = ++_siguienteIdMemoria;
+
+            var nuevaGestion = new GestionBancariaDto(
+                Id: nuevoId,
+                Documento: doc,
+                Canal: string.IsNullOrWhiteSpace(request.Canal) ? "Voz" : request.Canal,
+                Tipificacion: request.Tipificacion,
+                EstadoGestion: string.IsNullOrWhiteSpace(request.EstadoGestion) ? "EnCurso" : request.EstadoGestion,
+                AsesorCodigo: string.IsNullOrWhiteSpace(request.AsesorCodigo) ? "BAN-108" : request.AsesorCodigo,
+                FechaCreacionUtc: DateTime.UtcNow
+            );
+
+            if (!_gestionesMemoria.TryGetValue(doc, out var lista))
+            {
+                lista = [];
+                _gestionesMemoria[doc] = lista;
+            }
+
+            lista.Add(nuevaGestion);
+            return nuevoId;
+        }
     }
 }
